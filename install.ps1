@@ -1,4 +1,4 @@
-﻿param(
+param(
     [string]$Version = $env:VERSION,
     [string]$Binary = "",
     [switch]$NoModifyPath,
