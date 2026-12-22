@@ -1,0 +1,403 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+APP=tefy
+RELEASES_REPO="RaBYho/tefy-code-releases"
+INSTALL_DIR="$HOME/.tefy/bin"
+
+MUTED='\033[0;2m'
+RED='\033[0;31m'
+BASALT='\033[38;2;246;243;236m'
+COPPER='\033[38;2;229;103;62m'
+NC='\033[0m'
+
+usage() {
+    cat <<EOF
+Installateur Tefy Code
+
+Utilisation : install [options]
+
+Options :
+    -h, --help              Afficher cette aide
+    -v, --version <tag>     Installer une version précise (ex. tefy-v0.1.0 ou v0.1.0)
+    -b, --binary <chemin>   Installer depuis un binaire local au lieu de télécharger
+        --no-modify-path    Ne pas modifier les fichiers de configuration du shell
+
+Exemples :
+    curl -fsSL https://raw.githubusercontent.com/${RELEASES_REPO}/main/install | bash
+    curl -fsSL https://raw.githubusercontent.com/${RELEASES_REPO}/main/install | bash -s -- --version tefy-v0.1.0
+    ./install --binary packages/cli/dist/cli-linux-x64/bin/tefy
+EOF
+}
+
+requested_version=${VERSION:-}
+no_modify_path=false
+binary_path=""
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        -v|--version)
+            if [[ -n "${2:-}" ]]; then
+                requested_version="$2"
+                shift 2
+            else
+                echo -e "${RED}Erreur : --version requiert une valeur${NC}" >&2
+                exit 1
+            fi
+            ;;
+        -b|--binary)
+            if [[ -n "${2:-}" ]]; then
+                binary_path="$2"
+                shift 2
+            else
+                echo -e "${RED}Erreur : --binary requiert un chemin${NC}" >&2
+                exit 1
+            fi
+            ;;
+        --no-modify-path)
+            no_modify_path=true
+            shift
+            ;;
+        *)
+            echo -e "${COPPER}Attention : option inconnue '$1'${NC}" >&2
+            shift
+            ;;
+    esac
+done
+
+mkdir -p "$INSTALL_DIR"
+
+print_message() {
+    local level=$1
+    local message=$2
+    local color="$NC"
+    case "$level" in
+        info) color="$NC" ;;
+        warning) color="$COPPER" ;;
+        error) color="$RED" ;;
+    esac
+    echo -e "${color}${message}${NC}"
+}
+
+install_tmp_dir=""
+cleanup_tmp() {
+    if [ -n "${install_tmp_dir:-}" ]; then
+        rm -rf "$install_tmp_dir"
+        install_tmp_dir=""
+    fi
+}
+trap cleanup_tmp EXIT
+
+check_version() {
+    if command -v "$APP" >/dev/null 2>&1; then
+        local installed_version
+        installed_version=$("$APP" --version 2>/dev/null || echo "")
+        installed_version="${installed_version##* }"
+        installed_version="${installed_version#v}"
+        if [ -n "$installed_version" ]; then
+            print_message info "${MUTED}Version déjà installée : ${NC}${installed_version}"
+        fi
+    fi
+}
+
+detect_target() {
+    local raw_os
+    raw_os=$(uname -s)
+    os=$(echo "$raw_os" | tr '[:upper:]' '[:lower:]')
+    case "$raw_os" in
+        Darwin*) os="darwin" ;;
+        Linux*) os="linux" ;;
+        MINGW*|MSYS*|CYGWIN*) os="windows" ;;
+    esac
+
+    arch=$(uname -m)
+    case "$arch" in
+        aarch64|arm64) arch="arm64" ;;
+        x86_64|amd64) arch="x64" ;;
+    esac
+
+    if [ "$os" = "darwin" ] && [ "$arch" = "x64" ]; then
+        local rosetta_flag
+        rosetta_flag=$(sysctl -n sysctl.proc_translated 2>/dev/null || echo 0)
+        if [ "$rosetta_flag" = "1" ]; then
+            arch="arm64"
+        fi
+    fi
+
+    if [ "$os" = "windows" ] && [ "$arch" = "x64" ]; then
+        if [[ "$raw_os" == *-ARM64 || "${PROCESSOR_IDENTIFIER:-}" == ARM* ]]; then
+            arch="arm64"
+        fi
+    fi
+
+    case "$os-$arch" in
+        linux-x64|linux-arm64|darwin-x64|darwin-arm64|windows-x64|windows-arm64) ;;
+        *)
+            print_message error "Système ou architecture non pris en charge : $os/$arch" >&2
+            exit 1
+            ;;
+    esac
+
+    local is_musl=false
+    if [ "$os" = "linux" ]; then
+        if [ -f /etc/alpine-release ]; then
+            is_musl=true
+        elif command -v ldd >/dev/null 2>&1 && ldd --version 2>&1 | grep -qi musl; then
+            is_musl=true
+        fi
+    fi
+
+    local needs_baseline=false
+    if [ "$arch" = "x64" ]; then
+        if [ "$os" = "linux" ] && ! grep -qwi avx2 /proc/cpuinfo 2>/dev/null; then
+            needs_baseline=true
+        elif [ "$os" = "darwin" ] && [ "$(sysctl -n hw.optional.avx2_0 2>/dev/null || echo 0)" != "1" ]; then
+            needs_baseline=true
+        elif [ "$os" = "windows" ]; then
+            local ps out=""
+            ps="(Add-Type -MemberDefinition \"[DllImport(\"\"kernel32.dll\"\")] public static extern bool IsProcessorFeaturePresent(int ProcessorFeature);\" -Name Kernel32 -Namespace Win32 -PassThru)::IsProcessorFeaturePresent(40)"
+            if command -v powershell.exe >/dev/null 2>&1; then
+                out=$(powershell.exe -NoProfile -NonInteractive -Command "$ps" 2>/dev/null || true)
+            elif command -v pwsh >/dev/null 2>&1; then
+                out=$(pwsh -NoProfile -NonInteractive -Command "$ps" 2>/dev/null || true)
+            fi
+            out=$(echo "$out" | tr -d '\r' | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')
+            if [ "$out" != "true" ] && [ "$out" != "1" ]; then
+                needs_baseline=true
+            fi
+        fi
+    fi
+
+    local missing_cpu=""
+    if [ "$arch" = "x64" ]; then
+        if [ "$os" = "linux" ]; then
+            local cpu_flags
+            cpu_flags=$(grep -m1 '^flags' /proc/cpuinfo 2>/dev/null || true)
+            if [ -n "$cpu_flags" ] && { ! grep -qw sse4_2 <<<"$cpu_flags" || ! grep -qw popcnt <<<"$cpu_flags"; }; then
+                missing_cpu="SSE4.2 et POPCNT"
+            fi
+        elif [ "$os" = "darwin" ] && [ "$(sysctl -n hw.optional.avx1_0 2>/dev/null || echo 0)" = "0" ]; then
+            missing_cpu="AVX"
+        fi
+    fi
+    if [ -n "$missing_cpu" ]; then
+        print_message error "Ce processeur n'est pas compatible : Tefy Code requiert $missing_cpu." >&2
+        exit 1
+    fi
+
+    target="$os-$arch"
+    if [ "$needs_baseline" = "true" ]; then
+        target="$target-baseline"
+    fi
+    if [ "$is_musl" = "true" ]; then
+        target="$target-musl"
+    fi
+
+    if [ "$os" = "windows" ]; then
+        archive_ext="zip"
+        binary_name="${APP}.exe"
+    else
+        archive_ext="tar.gz"
+        binary_name="$APP"
+    fi
+}
+
+verify_checksum() {
+    local archive_file="$1"
+    local archive_name="$2"
+    local checksums_file="$3"
+
+    local expected
+    expected=$(awk -v name="$archive_name" '$2 == name || $2 == "*"name { print $1; exit }' "$checksums_file")
+    if [ -z "$expected" ]; then
+        print_message error "Somme de contrôle introuvable pour $archive_name dans checksums.txt" >&2
+        exit 1
+    fi
+
+    local actual=""
+    if command -v sha256sum >/dev/null 2>&1; then
+        actual=$(sha256sum "$archive_file" | awk '{ print $1 }')
+    elif command -v shasum >/dev/null 2>&1; then
+        actual=$(shasum -a 256 "$archive_file" | awk '{ print $1 }')
+    else
+        print_message warning "Aucun outil sha256sum/shasum trouvé ; vérification SHA-256 ignorée." >&2
+        return 0
+    fi
+
+    if [ "$actual" != "$expected" ]; then
+        print_message error "Échec de la vérification SHA-256 pour $archive_name" >&2
+        print_message error "  Attendu : $expected" >&2
+        print_message error "  Reçu    : $actual" >&2
+        exit 1
+    fi
+}
+
+install_from_binary() {
+    if [ ! -f "$binary_path" ]; then
+        print_message error "Erreur : binaire introuvable à ${binary_path}" >&2
+        exit 1
+    fi
+    local installed_binary="$APP"
+    case "$(uname -s)" in
+        MINGW*|MSYS*|CYGWIN*) installed_binary="${APP}.exe" ;;
+    esac
+    print_message info "\n${MUTED}Installation de ${NC}${APP} ${MUTED}depuis : ${NC}${binary_path}"
+    cp "$binary_path" "$INSTALL_DIR/$installed_binary"
+    chmod 755 "$INSTALL_DIR/$installed_binary"
+}
+
+download_and_install() {
+    if ! command -v curl >/dev/null 2>&1; then
+        print_message error "Erreur : 'curl' est requis mais n'est pas installé." >&2
+        exit 1
+    fi
+
+    detect_target
+
+    local base_url filename
+    filename="${APP}-${target}.${archive_ext}"
+    if [ -n "$requested_version" ]; then
+        base_url="https://github.com/${RELEASES_REPO}/releases/download/${requested_version}"
+        print_message info "\n${MUTED}Installation de ${NC}${APP} ${MUTED}(version ${requested_version}, ${target})…${NC}"
+    else
+        base_url="https://github.com/${RELEASES_REPO}/releases/latest/download"
+        print_message info "\n${MUTED}Installation de la dernière version de ${NC}${APP} ${MUTED}(${target})…${NC}"
+    fi
+
+    local tmp_dir="${TMPDIR:-/tmp}/tefy_install_$$"
+    mkdir -p "$tmp_dir"
+    install_tmp_dir="$tmp_dir"
+
+    local archive_path="$tmp_dir/$filename"
+    local checksums_path="$tmp_dir/checksums.txt"
+
+    if ! curl -f -# -L --connect-timeout 15 "${base_url}/${filename}" > "$archive_path"; then
+        print_message error "Impossible de télécharger ${base_url}/${filename}" >&2
+        print_message info "${MUTED}Vérifiez les versions disponibles : https://github.com/${RELEASES_REPO}/releases${NC}" >&2
+        exit 1
+    fi
+
+    if ! curl -fsSL --connect-timeout 15 "${base_url}/checksums.txt" > "$checksums_path"; then
+        print_message error "Impossible de télécharger checksums.txt depuis ${base_url}/checksums.txt" >&2
+        exit 1
+    fi
+
+    verify_checksum "$archive_path" "$filename" "$checksums_path"
+
+    if [ "$archive_ext" = "zip" ]; then
+        if command -v unzip >/dev/null 2>&1; then
+            unzip -oq "$archive_path" -d "$tmp_dir"
+        elif command -v powershell.exe >/dev/null 2>&1; then
+            powershell.exe -NoProfile -NonInteractive -Command "Expand-Archive -Force -Path '$(cygpath -w "$archive_path" 2>/dev/null || echo "$archive_path")' -DestinationPath '$(cygpath -w "$tmp_dir" 2>/dev/null || echo "$tmp_dir")'"
+        else
+            print_message error "Erreur : 'unzip' est requis pour extraire $filename." >&2
+            exit 1
+        fi
+    else
+        if ! command -v tar >/dev/null 2>&1; then
+            print_message error "Erreur : 'tar' est requis mais n'est pas installé." >&2
+            exit 1
+        fi
+        tar -xzf "$archive_path" -C "$tmp_dir"
+    fi
+
+    if [ ! -f "$tmp_dir/$binary_name" ]; then
+        print_message error "Erreur : binaire '$binary_name' introuvable dans l'archive $filename." >&2
+        exit 1
+    fi
+
+    mv "$tmp_dir/$binary_name" "$INSTALL_DIR/$binary_name"
+    chmod 755 "$INSTALL_DIR/$binary_name"
+    cleanup_tmp
+}
+
+if [ -n "$binary_path" ]; then
+    install_from_binary
+else
+    check_version
+    download_and_install
+fi
+
+path_added=false
+add_to_path() {
+    local config_file=$1
+    local command=$2
+
+    if grep -Fxq "$command" "$config_file"; then
+        print_message info "${MUTED}Le chemin est déjà présent dans ${NC}$config_file"
+    elif [[ -w $config_file ]]; then
+        echo -e "\n# tefy" >> "$config_file"
+        echo "$command" >> "$config_file"
+        path_added=true
+        print_message info "${MUTED}Ajouté au PATH dans ${NC}$config_file"
+    else
+        print_message warning "Ajoutez manuellement ce dossier à $config_file :"
+        print_message info "  $command"
+    fi
+}
+
+XDG_CONFIG_HOME=${XDG_CONFIG_HOME:-$HOME/.config}
+current_shell=$(basename "${SHELL:-sh}")
+
+case "$current_shell" in
+    fish) config_files="$HOME/.config/fish/config.fish" ;;
+    zsh) config_files="${ZDOTDIR:-$HOME}/.zshrc ${ZDOTDIR:-$HOME}/.zshenv $XDG_CONFIG_HOME/zsh/.zshrc $XDG_CONFIG_HOME/zsh/.zshenv" ;;
+    bash) config_files="$HOME/.bashrc $HOME/.bash_profile $HOME/.profile $XDG_CONFIG_HOME/bash/.bashrc $XDG_CONFIG_HOME/bash/.bash_profile" ;;
+    ash|sh) config_files="$HOME/.ashrc $HOME/.profile /etc/profile" ;;
+    *) config_files="$HOME/.bashrc $HOME/.bash_profile $XDG_CONFIG_HOME/bash/.bashrc $XDG_CONFIG_HOME/bash/.bash_profile" ;;
+esac
+
+if [[ "$no_modify_path" != "true" ]] && [[ ":$PATH:" != *":$INSTALL_DIR:"* ]]; then
+    config_file=""
+    for file in $config_files; do
+        if [[ -f "$file" ]]; then
+            config_file="$file"
+            break
+        fi
+    done
+
+    if [[ -z "$config_file" ]]; then
+        case "$current_shell" in
+            zsh) new_config_file="${ZDOTDIR:-$HOME}/.zshrc" ;;
+            fish) new_config_file="$HOME/.config/fish/config.fish" ;;
+            *) new_config_file="" ;;
+        esac
+        if [[ -n "$new_config_file" ]] && mkdir -p "$(dirname "$new_config_file")" 2>/dev/null && touch "$new_config_file" 2>/dev/null; then
+            config_file="$new_config_file"
+        fi
+    fi
+
+    if [[ -z "$config_file" ]]; then
+        print_message warning "Aucun fichier de configuration trouvé pour $current_shell. Ajoutez manuellement au PATH :"
+        print_message info "  export PATH=\"$INSTALL_DIR:\$PATH\""
+    elif [ "$current_shell" = "fish" ]; then
+        add_to_path "$config_file" "fish_add_path $INSTALL_DIR"
+    else
+        add_to_path "$config_file" "export PATH=\"$INSTALL_DIR:\$PATH\""
+    fi
+fi
+
+if [ -n "${GITHUB_ACTIONS-}" ] && [ "${GITHUB_ACTIONS}" == "true" ] && [ -n "${GITHUB_PATH:-}" ]; then
+    echo "$INSTALL_DIR" >> "$GITHUB_PATH"
+fi
+
+echo -e ""
+echo -e "${BASALT}▀▀█▀▀       ▄▀▀                   █      ${NC}"
+echo -e "${BASALT}  █   █▀▀█ ▀█▀ █  █  █▀▀▀ █▀▀█ █▀▀█ █▀▀█ ${NC}"
+echo -e "${BASALT}  █   █▀▀▀  █  █▄▄█  █    █  █ █  █ █▀▀▀ ${NC}"
+echo -e "${BASALT}  ▀   ▀▀▀▀  ▀  ▀▀▀█  ▀▀▀▀ ▀▀▀▀ ▀▀▀▀ ▀▀▀▀ ${COPPER}▀${NC}"
+echo -e ""
+echo -e "${MUTED}Tefy Code est installé dans ${NC}${INSTALL_DIR}"
+echo -e ""
+if [[ "$path_added" == "true" ]]; then
+    echo -e "exec \$SHELL   ${MUTED}# Recharger le PATH (ou ouvrir un nouveau terminal)${NC}"
+fi
+echo -e "cd <projet>   ${MUTED}# Ouvrir votre projet${NC}"
+echo -e "tefy          ${MUTED}# Lancer Tefy Code (connexion OAuth au 1er lancement)${NC}"
+echo -e ""
+echo -e "${MUTED}Releases : ${NC}https://github.com/${RELEASES_REPO}/releases"
+echo -e ""
