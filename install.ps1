@@ -25,7 +25,7 @@ Options :
 
 Exemples :
     irm https://raw.githubusercontent.com/$ReleasesRepo/main/install.ps1 | iex
-    .\install.ps1 -Binary packages\cli\dist\cli-win32-x64\bin\tefy.exe
+    .\install.ps1 -Binary packages\cli\dist\cli-windows-x64\bin\tefy.exe
 "@
     exit 0
 }
